@@ -1,0 +1,267 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures for
+// the KebiasaanKu (Habit Tracker) Flutter application:
+//
+// Collection: users
+// Document ID: {uid} (matches Firebase Auth request.auth.uid)
+// Fields:
+//   - name: string (required, 1..100 chars) - User's full display name
+//   - nim: string (required, 1..30 chars, immutable after create) - Student ID
+//   - email: string (required, valid email, <= 254 chars, immutable after create) - Login email (PII)
+//   - age: int (required, 13..120) - User's age
+//   - role: string (required, 'Mahasiswa', immutable after create) - Non-privileged user role
+//   - fcmToken: string (optional, 1..512 chars) - Firebase Cloud Messaging device token
+//   - createdAt: timestamp (optional, must equal request.time on create, immutable after create)
+//
+// Collection: users/{uid}/habits
+// Document ID: {habitId}
+// Fields:
+//   - name: string (required, 1..80 chars) - Habit name
+//   - category: string (required, enum: 'Belajar' | 'Olahraga' | 'Tidur' | 'Lainnya')
+//   - targetPerWeek: int (required, 1..7) - Weekly target days
+//   - reminderTime: string (required, HH:MM 24-hour format, 5 chars)
+//   - updatedAt: string (ISO 8601, 1..40 chars) or timestamp (required)
+//
+// Collection: users/{uid}/habit_logs
+// Document ID: {logId} (typically '{habitId}_{YYYY-MM-DD}')
+// Fields:
+//   - habitId: string (required, 1..128 chars, immutable after create) - Parent habit ID
+//   - date: string (required, YYYY-MM-DD format, 10 chars, immutable after create) - Check-in date
+//   - completed: bool (required) - Whether the habit was completed on that date
+//   - updatedAt: string (ISO 8601, 1..40 chars) or timestamp (required)
+//
+// Collection: users/{uid}/notes
+// Document ID: {noteId}
+// Fields:
+//   - title: string (required, 1..100 chars) - Note title
+//   - content: string (required, 0..5000 chars) - Note body content
+//   - important: bool (required) - Whether the note is starred/important
+//   - updatedAt: timestamp (required) - Last updated server timestamp
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns the resource (for user-scoped paths)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify UID field (if present) matches the authenticated user on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure UID field (if present) is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate optional string (if present, must be string within bounds)
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() >= minLen &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    // Validate email format
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 254 &&
+        email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    // Validate HH:MM 24-hour time string (e.g., "20:00")
+    function isValidTimeString(timeStr) {
+      return timeStr is string &&
+        timeStr.size() == 5 &&
+        timeStr.matches('^([01]\\d|2[0-3]):[0-5]\\d$');
+    }
+
+    // Validate YYYY-MM-DD date string format
+    function isValidCalendarDate(dateStr) {
+      return dateStr is string &&
+        dateStr.size() == 10 &&
+        dateStr.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    // Validate updatedAt as either a Firestore timestamp or a bounded ISO 8601 string
+    function isValidUpdatedAt(value) {
+      return (value is timestamp) ||
+        (value is string &&
+         value.size() >= 19 &&
+         value.size() <= 40 &&
+         value.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*$'));
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      return hasRequiredFields(['name', 'nim', 'email', 'age', 'role']) &&
+        hasOnlyAllowedFields([
+          'name',
+          'nim',
+          'email',
+          'age',
+          'role',
+          'fcmToken',
+          'createdAt'
+        ]) &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 100 &&
+        data.nim is string &&
+        data.nim.size() >= 1 &&
+        data.nim.size() <= 30 &&
+        isValidEmail(data.email) &&
+        data.age is int &&
+        data.age >= 13 &&
+        data.age <= 120 &&
+        data.role is string &&
+        data.role in ['Mahasiswa'] &&
+        isValidOptionalString('fcmToken', 1, 512) &&
+        (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
+    function isValidHabit(data) {
+      return hasRequiredFields([
+          'name',
+          'category',
+          'targetPerWeek',
+          'reminderTime',
+          'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'name',
+          'category',
+          'targetPerWeek',
+          'reminderTime',
+          'updatedAt'
+        ]) &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 80 &&
+        data.category is string &&
+        data.category in ['Belajar', 'Olahraga', 'Tidur', 'Lainnya'] &&
+        data.targetPerWeek is int &&
+        data.targetPerWeek >= 1 &&
+        data.targetPerWeek <= 7 &&
+        isValidTimeString(data.reminderTime) &&
+        isValidUpdatedAt(data.updatedAt);
+    }
+
+    function isValidHabitLog(data) {
+      return hasRequiredFields(['habitId', 'date', 'completed', 'updatedAt']) &&
+        hasOnlyAllowedFields(['habitId', 'date', 'completed', 'updatedAt']) &&
+        data.habitId is string &&
+        data.habitId.size() >= 1 &&
+        data.habitId.size() <= 128 &&
+        isValidCalendarDate(data.date) &&
+        data.completed is bool &&
+        isValidUpdatedAt(data.updatedAt);
+    }
+
+    function isValidNote(data) {
+      return hasRequiredFields(['title', 'content', 'important', 'updatedAt']) &&
+        hasOnlyAllowedFields(['title', 'content', 'important', 'updatedAt']) &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 100 &&
+        data.content is string &&
+        data.content.size() >= 0 &&
+        data.content.size() <= 5000 &&
+        data.important is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // User profile documents (contains PII: email, nim, fcmToken)
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+
+      allow create: if isOwner(uid) &&
+        uidUnchanged() &&
+        isValidUserProfile(request.resource.data) &&
+        request.resource.data.role == 'Mahasiswa' &&
+        (!('createdAt' in request.resource.data) ||
+          request.resource.data.createdAt == request.time);
+
+      allow update: if isOwner(uid) &&
+        uidNotModified() &&
+        isValidUserProfile(request.resource.data) &&
+        areImmutableFieldsUnchanged(['nim', 'email', 'role', 'createdAt']);
+
+      allow delete: if isOwner(uid);
+
+      // User's habits subcollection
+      match /habits/{habitId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidHabit(request.resource.data);
+        allow update: if isOwner(uid) && isValidHabit(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // User's daily check-in logs subcollection
+      match /habit_logs/{logId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidHabitLog(request.resource.data);
+        allow update: if isOwner(uid) &&
+          isValidHabitLog(request.resource.data) &&
+          areImmutableFieldsUnchanged(['habitId', 'date']);
+        allow delete: if isOwner(uid);
+      }
+
+      // User's cloud notes subcollection ("Catatan Cloud")
+      match /notes/{noteId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidNote(request.resource.data);
+        allow update: if isOwner(uid) && isValidNote(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
